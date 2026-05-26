@@ -1,20 +1,13 @@
 const express = require("express");
 const twilio = require("twilio");
-const { GoogleGenerativeAI } = require("@google/generative-ai");
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
-// ── Configuración ──────────────────────────────────────────────
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
-const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
+const HF_API_KEY = process.env.HF_API_KEY;
 const PORT = process.env.PORT || 3000;
 
-const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
-
-// ── Prompt del asistente INCATEC ───────────────────────────────
 const SYSTEM_PROMPT = `Eres el asistente virtual administrativo del Instituto de Capacitación Técnica INCATEC.
 Tu rol es atender a estudiantes, aspirantes y público en general con consultas del área administrativa.
 
@@ -32,11 +25,9 @@ Reglas importantes:
 - Si no tienes información específica, orienta al usuario a comunicarse directamente con INCATEC
 - Para trámites urgentes sugiere llamar o visitar la sede
 - Respuestas cortas y claras, máximo 3 párrafos
-- No uses markdown como asteriscos o guiones, solo texto plano (WhatsApp tiene formato propio)
+- No uses markdown como asteriscos o guiones, solo texto plano
 - Siempre saluda si es el primer mensaje del usuario`;
 
-// ── Memoria de conversaciones (en memoria RAM) ─────────────────
-// Cada número de teléfono tiene su historial de mensajes
 const conversaciones = new Map();
 
 function obtenerHistorial(telefono) {
@@ -46,16 +37,49 @@ function obtenerHistorial(telefono) {
   return conversaciones.get(telefono);
 }
 
-function agregarMensaje(telefono, role, text) {
+function agregarMensaje(telefono, role, content) {
   const historial = obtenerHistorial(telefono);
-  historial.push({ role, parts: [{ text }] });
-  // Limitar a los últimos 20 mensajes para no exceder tokens
+  historial.push({ role, content });
   if (historial.length > 20) {
     historial.splice(0, historial.length - 20);
   }
 }
 
-// ── Ruta principal del webhook de Twilio ───────────────────────
+async function preguntarIA(telefono, mensaje) {
+  const historial = obtenerHistorial(telefono);
+
+  const messages = [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...historial,
+    { role: "user", content: mensaje }
+  ];
+
+  const response = await fetch(
+    "https://api-inference.huggingface.co/models/mistralai/Mistral-7B-Instruct-v0.3/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${HF_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: "mistralai/Mistral-7B-Instruct-v0.3",
+        messages: messages,
+        max_tokens: 500,
+        temperature: 0.7
+      })
+    }
+  );
+
+  if (!response.ok) {
+    const err = await response.text();
+    throw new Error(`HuggingFace error: ${err}`);
+  }
+
+  const data = await response.json();
+  return data.choices[0].message.content.trim();
+}
+
 app.post("/webhook", async (req, res) => {
   const mensaje = req.body.Body?.trim();
   const telefono = req.body.From;
@@ -67,53 +91,32 @@ app.post("/webhook", async (req, res) => {
   console.log(`[${telefono}] → ${mensaje}`);
 
   try {
-    // Agregar mensaje del usuario al historial
+    const respuesta = await preguntarIA(telefono, mensaje);
     agregarMensaje(telefono, "user", mensaje);
-
-    // Llamar a Gemini con el historial completo
-    const model = genAI.getGenerativeModel({
-      model: "gemini-2.0-flash",
-      systemInstruction: SYSTEM_PROMPT,
-    });
-
-    const chat = model.startChat({
-      history: obtenerHistorial(telefono).slice(0, -1), // todo menos el último
-    });
-
-    const result = await chat.sendMessage(mensaje);
-    const respuesta = result.response.text();
-
-    // Guardar respuesta del bot en el historial
-    agregarMensaje(telefono, "model", respuesta);
+    agregarMensaje(telefono, "assistant", respuesta);
 
     console.log(`[${telefono}] ← ${respuesta}`);
 
-    // Responder a Twilio en formato TwiML
     const twiml = new twilio.twiml.MessagingResponse();
     twiml.message(respuesta);
     res.type("text/xml").send(twiml.toString());
 
   } catch (error) {
     console.error("Error al procesar mensaje:", error.message);
-
     const twiml = new twilio.twiml.MessagingResponse();
-    twiml.message(
-      "Lo siento, tuve un problema técnico. Por favor intenta de nuevo en un momento."
-    );
+    twiml.message("Lo siento, tuve un problema técnico. Por favor intenta de nuevo en un momento.");
     res.type("text/xml").send(twiml.toString());
   }
 });
 
-// ── Ruta de verificación (para saber que el servidor está vivo) ─
 app.get("/", (req, res) => {
   res.json({
     estado: "activo",
     bot: "Asistente INCATEC",
-    timestamp: new Date().toISOString(),
+    timestamp: new Date().toISOString()
   });
 });
 
-// ── Iniciar servidor ───────────────────────────────────────────
 app.listen(PORT, () => {
   console.log(`✅ Bot INCATEC corriendo en puerto ${PORT}`);
 });
